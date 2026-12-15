@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+from result_manager.auth import hash_password, verify_password
 from result_manager.grades import summarize
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -41,6 +42,20 @@ CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    username TEXT NOT NULL,
+    email TEXT NOT NULL,
+    password_hash TEXT NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_username
+    ON users(lower(username));
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_user_email
+    ON users(lower(email));
 """
 
 _SAMPLE = (
@@ -290,3 +305,72 @@ class Database:
             record.update(summary)
             results.append(record)
         return results
+
+    def add_user(
+        self, name: str, username: str, email: str, password: str
+    ) -> int:
+        cursor = self.conn.execute(
+            """
+            INSERT INTO users (name, username, email, password_hash)
+            VALUES (?, ?, ?, ?)
+            """,
+            (
+                name.strip(),
+                username.strip(),
+                email.strip().lower(),
+                hash_password(password),
+            ),
+        )
+        self.conn.commit()
+        return int(cursor.lastrowid)
+
+    def find_user(self, username_or_email: str) -> dict | None:
+        key = username_or_email.strip()
+        return self._one(
+            """
+            SELECT id, name, username, email, password_hash
+            FROM users
+            WHERE lower(username) = lower(?)
+               OR lower(email) = lower(?)
+            """,
+            (key, key),
+        )
+
+    def authenticate(self, username_or_email: str, password: str) -> dict | None:
+        user = self.find_user(username_or_email)
+        if user is None:
+            return None
+        if not verify_password(password, user["password_hash"]):
+            return None
+        return {
+            "id": user["id"],
+            "name": user["name"],
+            "username": user["username"],
+            "email": user["email"],
+        }
+
+    def username_taken(self, username: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM users WHERE lower(username) = lower(?)",
+            (username.strip(),),
+        ).fetchone()
+        return row is not None
+
+    def email_taken(self, email: str) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM users WHERE lower(email) = lower(?)",
+            (email.strip().lower(),),
+        ).fetchone()
+        return row is not None
+
+    def result_overview(self) -> dict[str, int]:
+        rows = self.results()
+        passed = sum(1 for row in rows if row["status"] == "Pass")
+        failed = sum(1 for row in rows if row["status"] == "Fail")
+        unmarked = sum(1 for row in rows if row["status"] == "No marks")
+        return {
+            "students": len(rows),
+            "passed": passed,
+            "failed": failed,
+            "unmarked": unmarked,
+        }
